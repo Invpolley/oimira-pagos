@@ -23,7 +23,15 @@ function crearFetchConCopia(CACHE_DATOS, rpcLectura) {
     var esRpcLectura = m === "POST" && rpcLectura.some(function (n) { return url.indexOf("/rest/v1/rpc/" + n) >= 0; });
     var esLectura = ((m === "GET" || m === "HEAD") && url.indexOf("/rest/v1/") >= 0) || esRpcLectura;
     if (!esLectura || !("caches" in window)) return fetch(input, init);
-    var clave = url + (url.indexOf("?") >= 0 ? "&" : "?") + "__m=" + m + (esRpcLectura ? "&__b=" + encodeURIComponent(String(init.body || "")) : "");
+    var bodyClave = "";
+    if (esRpcLectura) {
+      try {
+        var parsedBody = JSON.parse(String(init.body || "{}"));
+        delete parsedBody.p_token;
+        bodyClave = JSON.stringify(parsedBody);
+      } catch (e) { bodyClave = ""; }
+    }
+    var clave = url + (url.indexOf("?") >= 0 ? "&" : "?") + "__m=" + m + (esRpcLectura ? "&__b=" + encodeURIComponent(bodyClave) : "");
     async function copia(motivo) {
       try {
         var hit = await (await caches.open(CACHE_DATOS)).match(clave);
@@ -66,7 +74,12 @@ function tok(){ return SES ? SES.token : null; }
 function mostrarGate(txt){
   $("#pinGate").classList.remove("hidden"); $("#pinMsg").textContent = txt || ""; $("#pinInput").value = ""; setTimeout(function(){ $("#pinInput").focus(); }, 50);
 }
-function sesionFuera(txt){ SES = null; try { localStorage.removeItem(SES_KEY); } catch(e){} mostrarGate(txt); }
+function sesionFuera(txt){
+  SES = null;
+  try { localStorage.removeItem(SES_KEY); } catch(e){}
+  if ("caches" in window) caches.delete("datos-pagos-v1").catch(function(){});
+  mostrarGate(txt);
+}
 function entrar(){
   $("#pinGate").classList.add("hidden");
   $("#quien").textContent = "👤 " + String(SES.nombre || "").split(" ")[0];
@@ -103,12 +116,33 @@ $("#salir").onclick = function(e){ e.preventDefault(); if(confirm("¿Salir de Oi
 
 // Fecha local Venezuela (UTC-4) — leccion aprendida: nunca UTC para fechas de negocio.
 function hoyVE(){ return new Date(Date.now() - 14400000).toISOString().slice(0,10); }
+function isoVE(ts){
+  if(!ts) return hoyVE();
+  var s = String(ts);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  var d = new Date(s);
+  return isNaN(d.getTime()) ? s.slice(0,10) : new Date(d.getTime() - 14400000).toISOString().slice(0,10);
+}
+function r2(n){ var v = Math.round((Number(n) || 0) * 100) / 100; return Object.is(v, -0) ? 0 : v; }
+function parseMonto(v){ return Number(String(v == null ? "" : v).trim().replace(",", ".")); }
 function addDias(iso, n){ var d = new Date(iso + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0,10); }
 function addMes(iso){ var d = new Date(iso + "T12:00:00Z"); d.setUTCMonth(d.getUTCMonth() + 1); return d.toISOString().slice(0,10); }
-function fmtD(iso){ var p = iso.split("-"); return p[2] + "/" + p[1] + "/" + p[0]; }
-function fmtM(m, mo){ return (mo || "R$") + " " + Number(m).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
-function msg(id, t, err){ var el = $("#" + id); el.textContent = t || ""; el.className = "msg " + (err ? "err" : "ok"); if(t) setTimeout(function(){ el.textContent = ""; }, 4000); }
-function esc(s){ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+function fmtD(iso){ if(!iso) return "—"; var p = String(iso).slice(0,10).split("-"); return p.length === 3 ? p[2] + "/" + p[1] + "/" + p[0] : esc(iso); }
+function fmtM(m, mo){ return esc(mo || "R$") + " " + r2(m).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function msg(id, t, err){
+  var el = $("#" + id); if(!el) return;
+  el.textContent = t || ""; el.className = "msg " + (err ? "err" : "ok");
+  if(el._msgTimer) clearTimeout(el._msgTimer);
+  if(t) el._msgTimer = setTimeout(function(){ el.textContent = ""; }, 4000);
+}
+function esc(s){ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;"); }
+var EN_VUELO = {};
+async function conBloqueo(clave, fn){
+  if(EN_VUELO[clave]) return;
+  EN_VUELO[clave] = true;
+  try { return await fn(); }
+  finally { delete EN_VUELO[clave]; }
+}
 
 
 /* ===== Interconexion con la caja OiMira ===== */
@@ -148,26 +182,34 @@ document.getElementById("tabs").addEventListener("click", function(e){
 var EDIT_ID = null;
 $("#pVence").value = hoyVE();
 
-$("#pGuardar").onclick = async function(){
-  var titulo = $("#pTitulo").value.trim();
-  if(!titulo) return msg("pMsg", "Escribe qué se paga.", true);
-  var monto = Number($("#pMonto").value || 0);
-  if(!(monto > 0)) return msg("pMsg", "Escribe el monto.", true);
-  if(!$("#pVence").value) return msg("pMsg", "Pon la fecha de vencimiento.", true);
-  var fila = {
-    titulo: titulo,
-    proveedor: $("#pProv").value.trim() || null,
-    monto: monto,
-    moeda: $("#pMoeda").value,
-    vence: $("#pVence").value,
-    recurrencia: $("#pRec").value,
-    nota: $("#pNota").value.trim() || null,
-  };
-  var r = await rpcP("pagos_factura_guardar", { p_id: EDIT_ID, p_fila: fila });
-  if(r.error) return msg("pMsg", errRed(r.error), true);
-  msg("pMsg", EDIT_ID ? "✅ Actualizado." : "✅ Guardado.");
-  limpiarFormPago();
-  cargarPagos();
+$("#pGuardar").onclick = function(){
+  conBloqueo("pGuardar", async function(){
+    var titulo = $("#pTitulo").value.trim();
+    if(!titulo) return msg("pMsg", "Escribe qué se paga.", true);
+    var monto = r2(parseMonto($("#pMonto").value || 0));
+    if(!(monto > 0)) return msg("pMsg", "Escribe el monto.", true);
+    if(!$("#pVence").value) return msg("pMsg", "Pon la fecha de vencimiento.", true);
+    var fila = {
+      titulo: titulo,
+      proveedor: $("#pProv").value.trim() || null,
+      monto: monto,
+      moeda: $("#pMoeda").value,
+      vence: $("#pVence").value,
+      recurrencia: $("#pRec").value,
+      nota: $("#pNota").value.trim() || null,
+    };
+    var btn = $("#pGuardar"), orig = btn.textContent;
+    btn.disabled = true; btn.textContent = "Guardando…";
+    try {
+      var r = await rpcP("pagos_factura_guardar", { p_id: EDIT_ID, p_fila: fila });
+      if(r.error) return msg("pMsg", errRed(r.error), true);
+      msg("pMsg", EDIT_ID ? "✅ Actualizado." : "✅ Guardado.");
+      limpiarFormPago();
+      cargarPagos();
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  });
 };
 $("#pCancelar").onclick = function(){ limpiarFormPago(); };
 function limpiarFormPago(){
@@ -195,21 +237,22 @@ async function cargarPagos(){
   });
   // totales pendientes por moneda
   var tot = {};
-  pend.forEach(function(p){ tot[p.moeda] = (tot[p.moeda] || 0) + Number(p.saldo); });
+  pend.forEach(function(p){ tot[p.moeda] = r2((tot[p.moeda] || 0) + Number(p.saldo || 0)); });
   $("#pTotales").innerHTML = Object.keys(tot).map(function(m){
     return '<span class="tot">Pendiente: <b>' + fmtM(tot[m], m) + '</b></span>';
   }).join("") || "";
 
   function itemHTML(p, cls, tag){
     var recTxt = { semanal:"🔁 semanal", quincenal:"🔁 quincenal", mensual:"🔁 mensual" }[p.recurrencia] || "";
+    var pid = esc(p.id);
     return '<div class="item ' + (cls || "") + '">' +
       '<div class="row" style="justify-content:space-between">' +
         '<div style="min-width:0"><b>' + esc(p.titulo) + '</b>' + (p.proveedor ? ' <span class="meta">· ' + esc(p.proveedor) + '</span>' : '') +
         '<div class="meta">' + fmtM(p.monto, p.moeda) + (Number(p.abonado) > 0 ? ' · abonado ' + fmtM(p.abonado, p.moeda) + ' · <b>saldo ' + fmtM(p.saldo, p.moeda) + '</b>' : '') + ' · vence ' + fmtD(p.vence) + (recTxt ? ' · ' + recTxt : '') + (p.nota ? ' · ' + esc(p.nota) : '') + '</div></div>' +
         '<div class="row" style="gap:6px;flex-wrap:nowrap">' + tag +
-          '<button class="btn mini" onclick="pagar(\'' + p.id + '\')">💵 Pagar / Abonar</button>' +
-          '<button class="btn mini sec" onclick="editarPago(\'' + p.id + '\')">✏️</button>' +
-          '<button class="btn mini sec" style="color:var(--bad);border-color:var(--bad)" onclick="borrarPago(\'' + p.id + '\')">🗑</button>' +
+          '<button class="btn mini" onclick="pagar(\'' + pid + '\')">💵 Pagar / Abonar</button>' +
+          '<button class="btn mini sec" onclick="editarPago(\'' + pid + '\')">✏️</button>' +
+          '<button class="btn mini sec" style="color:var(--bad);border-color:var(--bad)" onclick="borrarPago(\'' + pid + '\')">🗑</button>' +
         '</div></div></div>';
   }
   var html = "";
@@ -228,31 +271,34 @@ function pintarHistPagos(){
   var q = $("#pHistBusca") ? $("#pHistBusca").value : "";
   var pagadosTodos = PAGOS.filter(function(p){ return p.estado === "pagado"; });
   $("#pHistN").textContent = pagadosTodos.length;
-  var lista = pagadosTodos.filter(function(p){ return coincide(q, [p.titulo, p.proveedor, p.nota, p.monto, p.moeda, p.pagado_at ? fmtD(p.pagado_at.slice(0,10)) : ""]); })
+  var lista = pagadosTodos.filter(function(p){ return coincide(q, [p.titulo, p.proveedor, p.nota, p.monto, p.moeda, p.pagado_at ? fmtD(isoVE(p.pagado_at)) : ""]); })
     .sort(function(a,b){ return (b.pagado_at || "").localeCompare(a.pagado_at || ""); });
   var pagados = q ? lista : lista.slice(0, 30);
   $("#pPagados").innerHTML = pagados.map(function(p){
     return '<div class="item"><div class="row" style="justify-content:space-between">' +
-      '<div><b>' + esc(p.titulo) + '</b>' + (p.proveedor ? ' <span class="meta">· ' + esc(p.proveedor) + '</span>' : '') + '<div class="meta">' + fmtM(p.monto, p.moeda) + ' · pagado ' + (p.pagado_at ? fmtD(p.pagado_at.slice(0,10)) : '') + '</div></div>' +
+      '<div><b>' + esc(p.titulo) + '</b>' + (p.proveedor ? ' <span class="meta">· ' + esc(p.proveedor) + '</span>' : '') + '<div class="meta">' + fmtM(p.monto, p.moeda) + ' · pagado ' + (p.pagado_at ? fmtD(isoVE(p.pagado_at)) : '') + '</div></div>' +
       '<span class="tag ok">pagado</span></div></div>';
   }).join("") || '<p class="meta" style="padding:8px">' + (q ? "Nada coincide con la búsqueda." : "Todavía no hay pagos en el histórico.") + '</p>';
 }
 
-window.pagar = async function(id){
-  var p = PAGOS.find(function(x){ return x.id === id; }); if(!p) return;
-  var saldo = Number(p.saldo);
-  var val = prompt("¿Cuánto pagas de \"" + p.titulo + "\"?\n(Saldo pendiente: " + fmtM(saldo, p.moeda) + " — puedes abonar una parte)", String(saldo));
-  if(val === null) return;
-  var monto = Number(val);
-  if(!(monto > 0)) return msg("pMsg", "Monto inválido.", true);
-  if(monto > saldo) return msg("pMsg", "⛔ El pago (" + fmtM(monto, p.moeda) + ") es mayor que el saldo (" + fmtM(saldo, p.moeda) + ").", true);
-  var canal = elegirCanalCaja(p.moeda, "pMsg"); if(canal === undefined) return;
-  var r = await rpcP("pagos_pagar_factura", { p_factura: id, p_monto: monto, p_canal: canal, p_nota: null });
-  if(r.error) return msg("pMsg", errRed(r.error), true);
-  var d = r.data || {}; var retiroId = d.retiro;
-  if(d.pagada) msg("pMsg", "✅ Factura pagada por completo." + (d.proxima ? " Se creó la próxima (" + fmtD(d.proxima) + ")." : "") + (retiroId ? " Descontado de la caja." : ""));
-  else msg("pMsg", "✅ Abono registrado. Saldo restante: " + fmtM(d.saldo, p.moeda) + "." + (retiroId ? " Descontado de la caja." : ""));
-  cargarPagos();
+window.pagar = function(id){
+  return conBloqueo("pagar:" + id, async function(){
+    var p = PAGOS.find(function(x){ return x.id === id; }); if(!p) return;
+    var saldo = r2(p.saldo);
+    var val = prompt("¿Cuánto pagas de \"" + p.titulo + "\"?\n(Saldo pendiente: " + fmtM(saldo, p.moeda) + " — puedes abonar una parte)", saldo.toFixed(2));
+    if(val === null) return;
+    var monto = r2(parseMonto(val));
+    if(!Number.isFinite(monto) || !(monto > 0)) return msg("pMsg", "Monto inválido.", true);
+    if(monto > saldo + 0.005) return msg("pMsg", "⛔ El pago (" + fmtM(monto, p.moeda) + ") es mayor que el saldo (" + fmtM(saldo, p.moeda) + ").", true);
+    if(monto > saldo) monto = saldo;
+    var canal = elegirCanalCaja(p.moeda, "pMsg"); if(canal === undefined) return;
+    var r = await rpcP("pagos_pagar_factura", { p_factura: id, p_monto: monto, p_canal: canal, p_nota: null });
+    if(r.error) return msg("pMsg", errRed(r.error), true);
+    var d = r.data || {}; var retiroId = d.retiro;
+    if(d.pagada) msg("pMsg", "✅ Factura pagada por completo." + (d.proxima ? " Se creó la próxima (" + fmtD(d.proxima) + ")." : "") + (retiroId ? " Descontado de la caja." : ""));
+    else msg("pMsg", "✅ Abono registrado. Saldo restante: " + fmtM(d.saldo, p.moeda) + "." + (retiroId ? " Descontado de la caja." : ""));
+    cargarPagos();
+  });
 };
 
 window.editarPago = function(id){
@@ -265,25 +311,35 @@ window.editarPago = function(id){
   $("#pVence").value = p.vence; $("#pRec").value = p.recurrencia; $("#pNota").value = p.nota || "";
   scrollTo({ top: 0, behavior: "smooth" });
 };
-window.borrarPago = async function(id){
-  if(!confirm("¿Eliminar este pago?")) return;
-  var r = await rpcP("pagos_factura_borrar", { p_id: id });
-  if(r.error) return msg("pMsg", "No se eliminó: " + errRed(r.error), true);
-  cargarPagos();
+window.borrarPago = function(id){
+  return conBloqueo("borrarPago:" + id, async function(){
+    if(!confirm("¿Eliminar este pago?")) return;
+    var r = await rpcP("pagos_factura_borrar", { p_id: id });
+    if(r.error) return msg("pMsg", "No se eliminó: " + errRed(r.error), true);
+    cargarPagos();
+  });
 };
 
 /* ===== CREDITOS ===== */
 var CREDITOS = [], ABONOS = [];
-$("#cGuardar").onclick = async function(){
-  var prov = $("#cProv").value.trim();
-  if(!prov) return msg("cMsg", "Escribe el proveedor.", true);
-  var monto = Number($("#cMonto").value || 0);
-  if(!(monto > 0)) return msg("cMsg", "Escribe el monto total del crédito.", true);
-  var r = await rpcP("pagos_credito_crear", { p_proveedor: prov, p_descripcion: $("#cDesc").value.trim() || null, p_monto: monto, p_moeda: $("#cMoeda").value });
-  if(r.error) return msg("cMsg", errRed(r.error), true);
-  ["cProv","cDesc","cMonto"].forEach(function(i){ $("#" + i).value = ""; });
-  msg("cMsg", "✅ Crédito guardado.");
-  cargarCreditos();
+$("#cGuardar").onclick = function(){
+  conBloqueo("cGuardar", async function(){
+    var prov = $("#cProv").value.trim();
+    if(!prov) return msg("cMsg", "Escribe el proveedor.", true);
+    var monto = r2(parseMonto($("#cMonto").value || 0));
+    if(!(monto > 0)) return msg("cMsg", "Escribe el monto total del crédito.", true);
+    var btn = $("#cGuardar"), orig = btn.textContent;
+    btn.disabled = true; btn.textContent = "Guardando…";
+    try {
+      var r = await rpcP("pagos_credito_crear", { p_proveedor: prov, p_descripcion: $("#cDesc").value.trim() || null, p_monto: monto, p_moeda: $("#cMoeda").value });
+      if(r.error) return msg("cMsg", errRed(r.error), true);
+      ["cProv","cDesc","cMonto"].forEach(function(i){ $("#" + i).value = ""; });
+      msg("cMsg", "✅ Crédito guardado.");
+      cargarCreditos();
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  });
 };
 
 async function cargarCreditos(){
@@ -293,44 +349,63 @@ async function cargarCreditos(){
   CREDITOS = DATOS.creditos || []; ABONOS = DATOS.abonos || [];
   pintarCreditos();
 }
+function saldoDeCredito(c){
+  var ab = r2(ABONOS.filter(function(a){ return a.credito_id === c.id; }).reduce(function(s,a){ return s + (Number(a.monto) || 0); }, 0));
+  var saldo = r2((Number(c.monto_total) || 0) - ab);
+  if(Math.abs(saldo) < 0.005) saldo = 0;
+  return { abonado: ab, saldo: saldo };
+}
 function pintarCreditos(){
-  function saldoDe(c){
-    var ab = ABONOS.filter(function(a){ return a.credito_id === c.id; }).reduce(function(s,a){ return s + Number(a.monto); }, 0);
-    return { abonado: ab, saldo: Number(c.monto_total) - ab };
-  }
+  function saldoDe(c){ return saldoDeCredito(c); }
   // 2026-10-05 (Polley): antigüedad de cada deuda y "hace cuánto" de cada abono.
-  // La fecha de la deuda = la fecha escrita en proveedor/descripción (dd/mm/aa o dd/mm/aaaa); si no hay, la de registro.
+  // La fecha de la deuda = la fecha escrita en proveedor/descripción (dd/mm/aa o dd/mm/aaaa); si no hay, la de registro en hora VE.
   function fechaDeuda(c){
     var t = (c.proveedor || "") + " " + (c.descripcion || "");
-    var m = t.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
-    if(m){ var y = m[3].length === 2 ? "20" + m[3] : m[3]; return y + "-" + ("0" + m[2]).slice(-2) + "-" + ("0" + m[1]).slice(-2); }
-    return String(c.created_at || hoyVE()).slice(0, 10);
+    var m = t.match(/\b(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})\b/);
+    if(m){
+      var dd = parseInt(m[1], 10), mm = parseInt(m[2], 10);
+      var yy = m[3].length === 2 ? 2000 + parseInt(m[3], 10) : parseInt(m[3], 10);
+      if(mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31 && yy >= 2000 && yy <= 2100){
+        var dt = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0));
+        if(dt.getUTCFullYear() === yy && dt.getUTCMonth() + 1 === mm && dt.getUTCDate() === dd){
+          return String(yy) + "-" + ("0" + mm).slice(-2) + "-" + ("0" + dd).slice(-2);
+        }
+      }
+    }
+    return isoVE(c.created_at);
   }
-  function diasDesde(iso){ return Math.max(0, Math.round((new Date(hoyVE() + "T12:00:00") - new Date(String(iso).slice(0,10) + "T12:00:00")) / 86400000)); }
+  function diasDesde(iso){
+    var s = String(iso || "").slice(0, 10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(s)) return 0;
+    var diff = Math.round((new Date(hoyVE() + "T12:00:00Z") - new Date(s + "T12:00:00Z")) / 86400000);
+    return Number.isFinite(diff) ? Math.max(0, diff) : 0;
+  }
   function hace(n){ return n === 0 ? "hoy" : n === 1 ? "ayer" : "hace " + n + " días"; }
   function edadTag(c){
-    var n = diasDesde(fechaDeuda(c));
+    var fd = fechaDeuda(c);
+    var n = diasDesde(fd);
     var col = c.cerrado ? "var(--muted)" : n >= 30 ? "#c2410c" : "var(--muted)";
     var bg = !c.cerrado && n >= 30 ? "background:#ffedd5;border-radius:6px;padding:1px 6px;" : "";
-    return '<div class="meta" style="margin-top:2px"><span style="color:' + col + ';' + bg + (n >= 30 && !c.cerrado ? 'font-weight:700' : '') + '">📅 desde ' + fmtD(fechaDeuda(c)) + ' · ' + (n === 0 ? "de hoy" : n + " día" + (n === 1 ? "" : "s")) + (n >= 30 && !c.cerrado ? " ⚠" : "") + '</span></div>';
+    return '<div class="meta" style="margin-top:2px"><span style="color:' + col + ';' + bg + (n >= 30 && !c.cerrado ? 'font-weight:700' : '') + '">📅 desde ' + fmtD(fd) + ' · ' + (n === 0 ? "de hoy" : n + " día" + (n === 1 ? "" : "s")) + (n >= 30 && !c.cerrado ? " ⚠" : "") + '</span></div>';
   }
   function credHTML(c){
     var s = saldoDe(c);
+    var cid = esc(c.id);
     var abonos = ABONOS.filter(function(a){ return a.credito_id === c.id; }).slice().sort(function(a, b){ return String(a.fecha).localeCompare(String(b.fecha)); });
     return '<div class="card">' +
       '<div class="row" style="justify-content:space-between">' +
         '<div><b>' + esc(c.proveedor) + '</b>' + (c.descripcion ? ' <span class="meta">· ' + esc(c.descripcion) + '</span>' : '') +
         '<div class="meta">Crédito: ' + fmtM(c.monto_total, c.moeda) + ' · Abonado: ' + fmtM(s.abonado, c.moeda) + '</div>' + edadTag(c) + '</div>' +
-        '<div style="text-align:right;white-space:nowrap"><span class="meta" style="margin-right:6px">saldo</span><span class="saldo" style="display:inline;color:' + (s.saldo > 0 ? "var(--bad)" : "var(--ok)") + '">' + fmtM(s.saldo, c.moeda) + '</span></div>' +
+        '<div style="text-align:right;white-space:nowrap"><span class="meta" style="margin-right:6px">saldo</span><span class="saldo" style="display:inline;color:' + (s.saldo > 0.005 ? "var(--bad)" : "var(--ok)") + '">' + fmtM(s.saldo, c.moeda) + '</span></div>' +
       '</div>' +
       (abonos.length ? '<div class="meta" style="margin-top:6px">' + abonos.map(function(a){ return '<span style="color:#15803d;font-weight:700">+' + fmtM(a.monto, c.moeda) + '</span> · ' + fmtD(a.fecha) + ' <span style="color:var(--muted)">(' + hace(diasDesde(a.fecha)) + ')</span>' + (a.nota ? ' · ' + esc(a.nota) : ''); }).join('<br>') + '</div>' : '') +
       (!c.cerrado ?
       '<div class="row" style="margin-top:8px">' +
-        '<input id="ab-' + c.id + '" type="number" step="0.01" placeholder="Monto del abono" style="width:140px" />' +
-        '<input id="abn-' + c.id + '" placeholder="Nota (opcional)" style="flex:1;min-width:90px" />' +
-        '<button class="btn mini" onclick="abonar(\'' + c.id + '\')">💵 Abonar</button>' +
-        (s.saldo <= 0 ? '<button class="btn mini sec" onclick="cerrarCredito(\'' + c.id + '\')">✔ Cerrar</button>' : '') +
-        '<button class="btn mini sec" style="color:var(--bad);border-color:var(--bad)" onclick="borrarCredito(\'' + c.id + '\')">🗑</button>' +
+        '<input id="ab-' + cid + '" type="number" step="0.01" placeholder="Monto del abono" style="width:140px" />' +
+        '<input id="abn-' + cid + '" placeholder="Nota (opcional)" style="flex:1;min-width:90px" />' +
+        '<button class="btn mini" onclick="abonar(\'' + cid + '\')">💵 Abonar</button>' +
+        (s.saldo <= 0.005 ? '<button class="btn mini sec" onclick="cerrarCredito(\'' + cid + '\')">✔ Cerrar</button>' : '') +
+        '<button class="btn mini sec" style="color:var(--bad);border-color:var(--bad)" onclick="borrarCredito(\'' + cid + '\')">🗑</button>' +
       '</div>' : '<div class="tag ok" style="margin-top:8px">cerrado</div>') +
     '</div>';
   }
@@ -341,15 +416,15 @@ function pintarCreditos(){
   // 💰 Gran total de deudas (todas las abiertas, por moneda) arriba
   var tot = {}, vieja = null, nViejas = 0;
   abiertos.forEach(function(c){
-    var s = saldoDe(c); if(!(s.saldo > 0)) return;
-    var mo = c.moeda || "R$"; tot[mo] = (tot[mo] || 0) + s.saldo;
+    var s = saldoDe(c); if(!(s.saldo > 0.005)) return;
+    var mo = c.moeda || "R$"; tot[mo] = r2((tot[mo] || 0) + s.saldo);
     var n = diasDesde(fechaDeuda(c)); if(n >= 30) nViejas++;
-    if(!vieja || n > vieja.n) vieja = { n: n, c: c };
+    if(Number.isFinite(n) && (!vieja || n > vieja.n)) vieja = { n: n, c: c };
   });
   var monedas = Object.keys(tot);
   $("#cTotal").innerHTML = monedas.length ?
     '<div class="card" style="border:2px solid var(--bad)">' +
-      '<div class="meta">💰 Total que debemos · ' + abiertos.filter(function(c){ return saldoDe(c).saldo > 0; }).length + ' crédito(s) abiertos</div>' +
+      '<div class="meta">💰 Total que debemos · ' + abiertos.filter(function(c){ return saldoDe(c).saldo > 0.005; }).length + ' crédito(s) abiertos</div>' +
       monedas.map(function(mo){ return '<div class="saldo" style="color:var(--bad);font-size:26px">' + fmtM(tot[mo], mo) + '</div>'; }).join("") +
       (vieja ? '<div class="meta" style="margin-top:4px">La más vieja: <b>' + esc(vieja.c.proveedor) + '</b> · ' + vieja.n + ' días</div>' : '') +
       (nViejas ? '<div style="margin-top:6px;background:#ffedd5;color:#9a3412;border-radius:8px;padding:6px 8px;font-size:13px;font-weight:700">⚠ ' + nViejas + ' deuda(s) con 30 días o más</div>' : '') +
@@ -361,36 +436,44 @@ function pintarCreditos(){
   $("#cCerrados").innerHTML = ce.map(credHTML).join("") || '<p class="meta" style="padding:8px">' + (q2 ? "Nada coincide con la búsqueda." : "Ninguno todavía.") + '</p>';
 }
 
-window.abonar = async function(id){
-  var monto = Number(document.getElementById("ab-" + id).value || 0);
-  if(!(monto > 0)) return msg("cMsg", "Escribe el monto del abono.", true);
-  var cred = CREDITOS.find(function(x){ return x.id === id; });
-  if(cred){
-    var abonado = ABONOS.filter(function(a){ return a.credito_id === id; }).reduce(function(s,a){ return s + Number(a.monto); }, 0);
-    var saldo = Number(cred.monto_total) - abonado;
-    if(monto > saldo) return msg("cMsg", "⛔ El abono (" + fmtM(monto, cred.moeda) + ") es mayor que el saldo (" + fmtM(saldo, cred.moeda) + "). Máximo: " + fmtM(saldo, cred.moeda) + ".", true);
-  }
-  var nota = document.getElementById("abn-" + id).value.trim() || null;
-  var canal = cred ? elegirCanalCaja(cred.moeda, "cMsg") : null; if(canal === undefined) return;
-  var r = await rpcP("pagos_pagar_credito", { p_credito: id, p_monto: monto, p_canal: canal, p_nota: nota });
-  if(r.error) return msg("cMsg", errRed(r.error), true);
-  var retiroId = (r.data || {}).retiro;
-  // 2026-09-29 (Polley): pagado por completo = pasa solo al histórico
-  msg("cMsg", ((r.data || {}).cerrado ? "✅ Crédito pagado por completo: pasó al 📜 histórico." : "✅ Abono registrado.") + (retiroId ? " Descontado de la caja." : ""));
-  cargarCreditos();
+window.abonar = function(id){
+  return conBloqueo("abonar:" + id, async function(){
+    var inp = document.getElementById("ab-" + id);
+    var monto = r2(parseMonto(inp ? inp.value : 0));
+    if(!Number.isFinite(monto) || !(monto > 0)) return msg("cMsg", "Escribe el monto del abono.", true);
+    var cred = CREDITOS.find(function(x){ return x.id === id; });
+    if(cred){
+      var s = saldoDeCredito(cred);
+      if(monto > s.saldo + 0.005) return msg("cMsg", "⛔ El abono (" + fmtM(monto, cred.moeda) + ") es mayor que el saldo (" + fmtM(s.saldo, cred.moeda) + "). Máximo: " + fmtM(s.saldo, cred.moeda) + ".", true);
+      if(monto > s.saldo) monto = s.saldo;
+    }
+    var notaEl = document.getElementById("abn-" + id);
+    var nota = notaEl ? (notaEl.value.trim() || null) : null;
+    var canal = cred ? elegirCanalCaja(cred.moeda, "cMsg") : null; if(canal === undefined) return;
+    var r = await rpcP("pagos_pagar_credito", { p_credito: id, p_monto: monto, p_canal: canal, p_nota: nota });
+    if(r.error) return msg("cMsg", errRed(r.error), true);
+    var retiroId = (r.data || {}).retiro;
+    // 2026-09-29 (Polley): pagado por completo = pasa solo al histórico
+    msg("cMsg", ((r.data || {}).cerrado ? "✅ Crédito pagado por completo: pasó al 📜 histórico." : "✅ Abono registrado.") + (retiroId ? " Descontado de la caja." : ""));
+    cargarCreditos();
+  });
 };
 
-window.cerrarCredito = async function(id){
-  if(!confirm("¿Cerrar este crédito? (saldo en cero)")) return;
-  var r = await rpcP("pagos_credito_cerrar", { p_id: id });
-  if(r.error) return msg("cMsg", "No se cerró: " + errRed(r.error), true);
-  cargarCreditos();
+window.cerrarCredito = function(id){
+  return conBloqueo("cerrarCredito:" + id, async function(){
+    if(!confirm("¿Cerrar este crédito? (saldo en cero)")) return;
+    var r = await rpcP("pagos_credito_cerrar", { p_id: id });
+    if(r.error) return msg("cMsg", "No se cerró: " + errRed(r.error), true);
+    cargarCreditos();
+  });
 };
-window.borrarCredito = async function(id){
-  if(!confirm("¿Eliminar este crédito con sus abonos?")) return;
-  var r = await rpcP("pagos_credito_borrar", { p_id: id });
-  if(r.error) return msg("cMsg", "No se eliminó: " + errRed(r.error), true);
-  cargarCreditos();
+window.borrarCredito = function(id){
+  return conBloqueo("borrarCredito:" + id, async function(){
+    if(!confirm("¿Eliminar este crédito con sus abonos?")) return;
+    var r = await rpcP("pagos_credito_borrar", { p_id: id });
+    if(r.error) return msg("cMsg", "No se eliminó: " + errRed(r.error), true);
+    cargarCreditos();
+  });
 };
 
 ["pHistBusca"].forEach(function(id){ var el = document.getElementById(id); if(el) el.addEventListener("input", pintarHistPagos); });
